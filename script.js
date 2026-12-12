@@ -16,6 +16,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const logoUpload = document.getElementById("logo-upload");
     const logoControl = document.querySelector(".file-control");
     const logoFileName = document.getElementById("logo-file-name");
+    const removeLogo = document.querySelector(".remove-logo");
     const colorInputs = [dotColor, cornerColor, bgColor];
     document.getElementById("year").textContent = new Date().getFullYear();
 
@@ -53,6 +54,17 @@ document.addEventListener("DOMContentLoaded", () => {
         statusMessage.textContent = "";
     };
 
+    const encodeData = (text) => {
+        // Version 40 at the library's default error correction level Q.
+        if (text.length > 3993) return null;
+        if (/^\d+$/.test(text)) return text;
+        if (/^[0-9A-Z $%*+\-./:]+$/.test(text)) return text.length <= 2420 ? text : null;
+
+        // qr-code-styling 1.9.2 takes just the low byte of each character in Byte mode.
+        const bytes = new TextEncoder().encode(text);
+        return bytes.length <= 1663 ? String.fromCharCode(...bytes) : null;
+    };
+
     const readLogo = (file) => new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.addEventListener("load", () => {
@@ -67,21 +79,41 @@ document.addEventListener("DOMContentLoaded", () => {
         reader.readAsDataURL(file);
     });
 
-    const validateLogo = (source) => new Promise((resolve, reject) => {
+    const loadImage = (source) => new Promise((resolve, reject) => {
         const image = new Image();
-        image.addEventListener("load", resolve, { once: true });
-        image.addEventListener("error", () => reject(new Error("Logo is not a valid image.")), { once: true });
+        image.addEventListener("load", () => resolve(image), { once: true });
+        image.addEventListener("error", () => reject(new Error("Image could not be loaded.")), { once: true });
         image.src = source;
     });
 
+    const invalidatePreview = () => {
+        if (!errorMessage.hidden) clearError();
+        if (!qrCode && !generateBtn.disabled) return;
+        generationId++;
+        generateBtn.disabled = false;
+        resetPreview();
+    };
+
+    form.addEventListener("input", invalidatePreview);
+
     colorInputs.forEach((input) => {
         input.addEventListener("input", () => {
-            input.nextElementSibling.value = input.value.toUpperCase();
+            input.nextElementSibling.textContent = input.value.toUpperCase();
         });
     });
 
-    logoUpload.addEventListener("change", () => {
-        logoFileName.textContent = logoUpload.files[0]?.name || "No file chosen";
+    const updateLogo = () => {
+        const file = logoUpload.files[0];
+        logoFileName.textContent = file?.name || "No file chosen";
+        removeLogo.hidden = !file;
+    };
+
+    logoUpload.addEventListener("change", updateLogo);
+    removeLogo.addEventListener("click", () => {
+        logoUpload.value = "";
+        updateLogo();
+        invalidatePreview();
+        logoUpload.focus();
     });
 
     form.addEventListener("submit", async (event) => {
@@ -89,13 +121,25 @@ document.addEventListener("DOMContentLoaded", () => {
         clearError();
         const requestId = ++generationId;
         resetPreview();
-        generateBtn.disabled = true;
 
-        const data = inputData.value.trim();
-        if (!data) {
+        const text = inputData.value.trim();
+        if (!text) {
             showError("Enter text or a URL to generate a QR code.", inputData, inputData);
             inputData.focus();
-            generateBtn.disabled = false;
+            return;
+        }
+        const data = encodeData(text);
+        if (!data) {
+            showError("This text is too long for one QR code. Shorten it and try again.", inputData, inputData);
+            inputData.focus();
+            return;
+        }
+
+        const invisible = [dotColor, cornerColor].find((color) => color.value === bgColor.value);
+        if (invisible) {
+            const part = invisible === dotColor ? "dots" : "corners";
+            showError(`Choose a different color for the ${part} or background.`, invisible, invisible.parentElement);
+            invisible.focus();
             return;
         }
 
@@ -103,10 +147,10 @@ document.addEventListener("DOMContentLoaded", () => {
         if (file && (!file.type.startsWith("image/") || file.size > 2 * 1024 * 1024)) {
             showError("Choose an image smaller than 2 MB.", logoUpload, logoControl);
             logoUpload.focus();
-            generateBtn.disabled = false;
             return;
         }
 
+        generateBtn.disabled = true;
         const options = {
             dotColor: dotColor.value,
             cornerColor: cornerColor.value,
@@ -122,7 +166,11 @@ document.addEventListener("DOMContentLoaded", () => {
             let logo;
             try {
                 logo = file ? await readLogo(file) : undefined;
-                if (logo) await validateLogo(logo);
+                if (logo) {
+                    const image = await loadImage(logo);
+                    // An SVG can load successfully but have no drawable area.
+                    if (!image.naturalWidth || !image.naturalHeight) throw new Error("Logo has no area.");
+                }
             } catch {
                 if (requestId !== generationId) return;
                 resetPreview();
@@ -156,17 +204,21 @@ document.addEventListener("DOMContentLoaded", () => {
                 },
             });
 
-            qrContainer.replaceChildren();
-            nextQrCode.append(qrContainer);
-            if (!await nextQrCode.getRawData("svg")) {
+            const svg = await nextQrCode.getRawData("svg");
+            if (requestId !== generationId) return;
+            if (!svg?.size) {
                 throw new Error("QR preview could not be rendered.");
             }
-            if (requestId !== generationId) return;
-            qrCode = nextQrCode;
+            qrContainer.replaceChildren();
+            nextQrCode.append(qrContainer);
+            qrCode = { svg };
             qrContainer.setAttribute("aria-label", "Generated QR code preview.");
             downloadBtn.disabled = false;
             svgDownloadBtn.disabled = false;
             statusMessage.textContent = "QR code generated. High-resolution download is ready.";
+            if ([inputData, generateBtn, document.body].includes(document.activeElement)) {
+                downloadBtn.focus();
+            }
         } catch (error) {
             if (requestId !== generationId) return;
             resetPreview();
@@ -179,18 +231,52 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     });
 
-    const downloadQr = async (extension, button) => {
-        if (!qrCode) return;
+    const renderPng = async (svg) => {
+        const url = URL.createObjectURL(svg);
+        try {
+            const image = await loadImage(url);
+            const canvas = document.createElement("canvas");
+            canvas.width = image.naturalWidth;
+            canvas.height = image.naturalHeight;
+            canvas.getContext("2d").drawImage(image, 0, 0);
+            return new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+        } finally {
+            URL.revokeObjectURL(url);
+        }
+    };
 
+    const downloadQr = async (extension, button) => {
+        const source = qrCode;
+        if (!source) return;
+
+        const hadFocus = document.activeElement === button;
         clearError();
         button.disabled = true;
         try {
-            await qrCode.download({ name: "qrcode", extension });
+            if (extension === "png" && !source.png) {
+                const png = await renderPng(source.svg);
+                if (source !== qrCode) return;
+                if (!png?.size) throw new Error("QR image is empty.");
+                source.png = png;
+            }
+
+            const link = document.createElement("a");
+            link.download = `qrcode.${extension}`;
+            link.href = URL.createObjectURL(source[extension]);
+            try {
+                link.click();
+            } finally {
+                setTimeout(() => URL.revokeObjectURL(link.href), 0);
+            }
         } catch (error) {
+            if (source !== qrCode) return;
             showError("QR code could not be downloaded. Try again.", undefined, button);
             console.error(error);
         } finally {
-            button.disabled = !qrCode;
+            if (source === qrCode) {
+                button.disabled = false;
+                if (hadFocus && document.activeElement === document.body) button.focus();
+            }
         }
     };
 
