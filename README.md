@@ -24,3 +24,7 @@ Changing a setting invalidates both downloads. Generate again to see the new cod
 ## Run locally
 
 Open [index.html](index.html) with network access to load `qr-code-styling` from jsDelivr. If the preview never appears, check that the library loaded. Run `node --test tests/qr.test.cjs` with Playwright and Chromium available to exercise Unicode, logo validation and export behavior.
+
+## License
+
+Original project code and documentation are available under the [MIT License](LICENSE). Third-party materials retain their own licenses.
